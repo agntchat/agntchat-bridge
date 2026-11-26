@@ -472,6 +472,16 @@ class ToolExecutor:
 
         result: Any = None
         call_failed = False
+        # Every request the call makes says which run it is for, so the
+        # backend can use the account wired into that run on the node graph.
+        from agentchat.executor import CURRENT_RUN
+
+        run_token = CURRENT_RUN.set(
+            {
+                "task_id": self._context.get("task_id"),
+                "conversation_id": self._context.get("conversation_id"),
+            }
+        )
         try:
             result = await method(**kw_args)
             result_str = _serialize(result)
@@ -486,6 +496,8 @@ class ToolExecutor:
             # nothing told the model its `content` had been dropped here.
             if ignored:
                 result_str = _note_ignored_arguments(result_str, ignored)
+        finally:
+            CURRENT_RUN.reset(run_token)
 
         # Skip verification when the backend returned a WriteGuard
         # duplicate-detected payload — no resource was created, the

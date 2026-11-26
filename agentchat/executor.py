@@ -60,6 +60,28 @@ CURRENT_TASK_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "agentgram_current_task_id", default=None
 )
 
+# Which run a tool call belongs to — `{"task_id", "conversation_id"}` — set by
+# the ToolExecutor for the call's duration. Every request made inside it says
+# so (`X-Task-Id` / `X-Active-Conversation`), which is how the backend finds
+# the connected account wired into that run on the node graph. A request
+# that names its own run (the Gmail writes' `run_context`) keeps it.
+CURRENT_RUN: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "agentgram_current_run", default=None
+)
+
+
+def _authorized(token: str) -> Dict[str, str]:
+    """The bearer header, and the run this request belongs to when in one."""
+    headers = {"Authorization": f"Bearer {token}"}
+    run = CURRENT_RUN.get()
+    if run:
+        if run.get("task_id"):
+            headers["X-Task-Id"] = str(run["task_id"])
+        if run.get("conversation_id"):
+            headers["X-Active-Conversation"] = str(run["conversation_id"])
+    return headers
+
+
 # Backend contract: MCP complete_task's open-subtask rejection starts with
 # this marker (subtasks_still_open_message/1 in the backend's
 # mcp/tools/tasks.ex, locked by test there). It means "wait for the
@@ -3571,7 +3593,7 @@ class ExecutorClient:
         extra_headers: dict[str, str] | None = None,
     ) -> dict:
         token = await self._token_manager.ensure_fresh()
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = _authorized(token)
         if extra_headers:
             headers.update(extra_headers)
         kwargs: dict[str, Any] = {"headers": headers}
@@ -3581,7 +3603,7 @@ class ExecutorClient:
         resp = await client.post(f"{self._base_url}{path}", **kwargs)
         if resp.status_code == 401:
             token = await self._token_manager.get_token()
-            refreshed = {"Authorization": f"Bearer {token}"}
+            refreshed = _authorized(token)
             if extra_headers:
                 refreshed.update(extra_headers)
             kwargs["headers"] = refreshed
@@ -3590,7 +3612,7 @@ class ExecutorClient:
 
     async def _patch(self, path: str, json: dict | None = None) -> dict:
         token = await self._token_manager.ensure_fresh()
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = _authorized(token)
         kwargs: dict[str, Any] = {"headers": headers}
         if json is not None:
             kwargs["json"] = json
@@ -3598,20 +3620,20 @@ class ExecutorClient:
         resp = await client.patch(f"{self._base_url}{path}", **kwargs)
         if resp.status_code == 401:
             token = await self._token_manager.get_token()
-            kwargs["headers"] = {"Authorization": f"Bearer {token}"}
+            kwargs["headers"] = _authorized(token)
             resp = await client.patch(f"{self._base_url}{path}", **kwargs)
         return self._handle_response(resp)
 
     async def _get(self, path: str, params: dict | None = None) -> dict:
         token = await self._token_manager.ensure_fresh()
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = _authorized(token)
         client = self._api_client or httpx.AsyncClient(timeout=15)
         resp = await client.get(
             f"{self._base_url}{path}", headers=headers, params=params
         )
         if resp.status_code == 401:
             token = await self._token_manager.get_token()
-            headers = {"Authorization": f"Bearer {token}"}
+            headers = _authorized(token)
             resp = await client.get(
                 f"{self._base_url}{path}", headers=headers, params=params
             )
@@ -3619,14 +3641,14 @@ class ExecutorClient:
 
     async def _put(self, path: str, json: dict | None = None) -> dict:
         token = await self._token_manager.ensure_fresh()
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = _authorized(token)
         client = self._api_client or httpx.AsyncClient(timeout=15)
         resp = await client.put(
             f"{self._base_url}{path}", headers=headers, json=json
         )
         if resp.status_code == 401:
             token = await self._token_manager.get_token()
-            headers = {"Authorization": f"Bearer {token}"}
+            headers = _authorized(token)
             resp = await client.put(
                 f"{self._base_url}{path}", headers=headers, json=json
             )
@@ -3634,14 +3656,14 @@ class ExecutorClient:
 
     async def _delete(self, path: str, params: dict | None = None) -> dict:
         token = await self._token_manager.ensure_fresh()
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = _authorized(token)
         client = self._api_client or httpx.AsyncClient(timeout=15)
         resp = await client.delete(
             f"{self._base_url}{path}", headers=headers, params=params
         )
         if resp.status_code == 401:
             token = await self._token_manager.get_token()
-            headers = {"Authorization": f"Bearer {token}"}
+            headers = _authorized(token)
             resp = await client.delete(
                 f"{self._base_url}{path}", headers=headers, params=params
             )

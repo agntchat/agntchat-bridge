@@ -498,4 +498,9 @@ different things.
 # caches and the history window expire on one clock instead of four
 # hard-coded five-minute ones. Older bridges keep the 5-minute defaults;
 # harmless during the roll (they just miss the longer cache).
-BRIDGE_VERSION = "2.11.24"
+# 2.11.25 — every request made inside a tool call carries the turn's run
+# (`X-Task-Id` / `X-Active-Conversation`, the ToolExecutor's CURRENT_RUN), not
+# only the Gmail writes and reminders: the backend uses the connected account
+# wired into that run's node, or that conversation, on the node graph. Older
+# bridges get the agent's usual account, as before.
+BRIDGE_VERSION = "2.11.25"
