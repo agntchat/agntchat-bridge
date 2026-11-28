@@ -3216,6 +3216,41 @@ def _tool_def_name(tool_def: dict[str, Any]) -> str | None:
     return None
 
 
+def _lent_tools(
+    task_directives: dict[str, Any] | None,
+    own_tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """The tools the server lent THIS turn (`lentTools`), minus any the agent has.
+
+    A task that is a run of a step on the node graph can carry tools wired
+    into that step: whole definitions, in the shape of the profile's
+    `resolvedTools`. They are that turn's and no other's, so they never go
+    into the bridge's own tool list (which is the agent's, read from the
+    profile): the caller adds them to the turn's tools and drops them with
+    the turn. The server decides what is lent; the bridge applies it.
+
+    Native server tools are not lendable (they are provider requests, not
+    dispatchable tools), and a malformed entry is skipped rather than
+    advertised half-formed.
+    """
+    lent = (task_directives or {}).get("lentTools")
+    if not isinstance(lent, list):
+        return []
+    have = {t.get("name") for t in (own_tools or []) if isinstance(t, dict)}
+    out: list[dict[str, Any]] = []
+    for tool in lent:
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        if not isinstance(name, str) or not name or name in have:
+            continue
+        if tool.get("category") == "server_tool":
+            continue
+        have.add(name)
+        out.append(tool)
+    return out
+
+
 def _build_tool_param_details_from_resolved(tools: list[dict[str, Any]]) -> str:
     """Build parameter details for single-shot mode from backend-resolved tool dicts.
 
@@ -4183,10 +4218,14 @@ def run_single_agent(
         task_id: str = "",
         source_message_id: str = "",
         last_seen_message_id: str = "",
+        tools: list[dict[str, Any]] | None = None,
     ) -> None:
+        # `tools`: this turn's own list, when it differs from the agent's
+        # (tools lent to a run). The context is per asyncio task, so it
+        # cannot outlive the turn or reach another one.
         if _has_mcp:
             backend.set_mcp_context(
-                resolved_tools=resolved_tools,
+                resolved_tools=tools if tools is not None else resolved_tools,
                 conversation_id=conv_id,
                 task_id=task_id,
                 owner_id=agent_owner_id or "",
@@ -4475,6 +4514,38 @@ def run_single_agent(
             turn_tool_defs = _tool_defs
             turn_resolved_tools = resolved_tools
             turn_tool_prompt_suffix = _tool_prompt_suffix
+
+        # Server-decided per-turn tool additions: tools lent to this run (a
+        # Tools node wired into the step on the node graph). Added to this
+        # turn's tools only; `resolved_tools` / `_tool_defs`, the agent's
+        # own, are never touched, so nothing lent survives the turn.
+        # `run_*` is the whole of what this run may use (the compound path
+        # and the CLI's MCP server take that, as they take the agent's whole
+        # list on any other turn).
+        run_tool_defs = _tool_defs
+        run_resolved_tools = resolved_tools
+        _lent = _lent_tools(task_directives, resolved_tools)
+        if _lent:
+            run_resolved_tools = list(resolved_tools or []) + _lent
+            turn_resolved_tools = list(turn_resolved_tools or []) + _lent
+            if execution_mode == "tool_use":
+                _lent_defs = (
+                    _resolved_tools_to_anthropic(_lent)
+                    if sync_backend_name in ("anthropic",)
+                    else _resolved_tools_to_openai(_lent)
+                )
+                turn_tool_defs = list(turn_tool_defs or []) + _lent_defs
+                run_tool_defs = list(_tool_defs or []) + _lent_defs
+            elif execution_mode == "single_shot" and not _has_mcp:
+                turn_tool_prompt_suffix = _build_tool_param_details_from_resolved(
+                    turn_resolved_tools
+                )
+            logger.info(
+                "[%s] %d tool(s) lent to task %s for this turn: %s",
+                executor_key, len(_lent), task.task_id or task.id,
+                ", ".join(t["name"] for t in _lent),
+            )
+        _mcp_tools = run_resolved_tools if _lent else None
         # Resolve skip-permissions live from this turn's directive (issue #68).
         _sync_skip_permissions(behavioral_config)
         # Resolve computer-use live from this turn's directive (same rationale).
@@ -4518,14 +4589,15 @@ def run_single_agent(
                 task.work_conversation_id or task.conversation_id or "",
                 task.task_id or "",
                 task_source_message_id,
+                tools=_mcp_tools,
             )
             # Build prompt from directives
             task_prompt = _compose_system_prompt(task_directives)
             return await _handle_compound_task(
                 task, execution_plan, executor, backend, task_prompt,
                 executor_key, history_limit, my_participant_id,
-                execution_mode, _tool_defs,
-                resolved_tools=resolved_tools,
+                execution_mode, run_tool_defs,
+                resolved_tools=run_resolved_tools,
                 my_display_name=agent_name,
                 owner_id=agent_owner_id,
             )
@@ -4639,6 +4711,7 @@ def run_single_agent(
             task.work_conversation_id or task.conversation_id or "",
             task.task_id or "",
             task_source_message_id,
+            tools=_mcp_tools,
         )
 
         presentations: list[dict[str, Any]] = []

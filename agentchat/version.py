@@ -503,4 +503,10 @@ different things.
 # only the Gmail writes and reminders: the backend uses the connected account
 # wired into that run's node, or that conversation, on the node graph. Older
 # bridges get the agent's usual account, as before.
-BRIDGE_VERSION = "2.11.25"
+# 2.11.26 — `lentTools` consumed: a task that is a run of a step on the node
+# graph can carry tools wired into that step, as whole definitions beside its
+# directives. The bridge adds them to that turn's tools (native defs, the
+# ToolExecutor's catalog, the CLI's MCP server) and to no other turn's; its
+# own tool list stays the agent's. An older bridge ignores the field, so a
+# lent tool is simply not there for it: the step runs with the agent's own.
+BRIDGE_VERSION = "2.11.26"
