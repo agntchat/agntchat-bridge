@@ -274,38 +274,6 @@ class GatewayMessage:
 
 
 @dataclass
-class ScopeRequest:
-    """A scope request received from an orchestrator via the gateway."""
-
-    id: str
-    requester_id: str
-    agent_id: str
-    conversation_id: str
-    content: str
-    status: str = "pending"
-    request_context: dict[str, Any] = field(default_factory=dict)
-    agent_profile: dict[str, Any] = field(default_factory=dict)
-    expires_at: str | None = None
-    raw: dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> ScopeRequest:
-        request_context = d.get("requestContext") or {}
-        return cls(
-            id=d["id"],
-            requester_id=d.get("requesterId", ""),
-            agent_id=d.get("agentId", ""),
-            conversation_id=d.get("conversationId", ""),
-            content=d.get("content", ""),
-            status=d.get("status", "pending"),
-            request_context=request_context,
-            agent_profile=request_context.get("agent_profile") or {},
-            expires_at=d.get("expiresAt"),
-            raw=d,
-        )
-
-
-@dataclass
 class AgentQuery:
     """One unit of agent-owned LLM work, to run on THIS agent's own seat.
 
@@ -349,7 +317,6 @@ class AgentQuery:
 TaskHandler = Callable[[GatewayTask], Awaitable[Union[Dict[str, Any], str, None]]]
 MessageHandler = Callable[[GatewayMessage], Awaitable[Union[str, None]]]
 TaskCompletedHandler = Callable[[Dict[str, Any]], Awaitable[None]]
-ScopeRequestHandler = Callable[["ScopeRequest"], Awaitable[Optional[Dict[str, Any]]]]
 AgentQueryHandler = Callable[["AgentQuery"], Awaitable[Optional[Dict[str, Any]]]]
 CommandHandler = Callable[[Dict[str, Any]], Awaitable[None]]
 
@@ -413,7 +380,6 @@ class ExecutorClient:
         self._executor_id: str | None = None
         self._task_handler: TaskHandler | None = None
         self._message_handler: MessageHandler | None = None
-        self._scope_request_handler: ScopeRequestHandler | None = None
         self._agent_query_handler: AgentQueryHandler | None = None
         self._task_completed_handlers: list[TaskCompletedHandler] = []
         # Handles backend control directives other than `shutdown` (which the
@@ -447,7 +413,7 @@ class ExecutorClient:
 
         # WebSocket gateway is the only delivery transport. On every WS
         # reconnect the bridge calls the server's `catchup` event, which
-        # drains any unclaimed QueuedMessage/QueuedTask/ScopeRequest rows
+        # drains any unclaimed QueuedMessage/QueuedTask/AgentQuery rows
         # for this agent and pushes them as normal gateway events. There
         # is no HTTP long-poll fallback.
         ws_scheme = "wss" if self._base_url.startswith("https") else "ws"
@@ -491,15 +457,6 @@ class ExecutorClient:
         be idempotent: it also runs after a handler that already cleaned up.
         """
         self._turn_cleanups[message_id] = cleanup
-
-    def on_scope_request(self, handler: ScopeRequestHandler) -> ScopeRequestHandler:
-        """Register a scope request handler function.
-
-        The handler receives a ScopeRequest and should return a dict with
-        title, description, and optionally scope_message, or None to skip.
-        """
-        self._scope_request_handler = handler
-        return handler
 
     def on_agent_query(self, handler: AgentQueryHandler) -> AgentQueryHandler:
         """Register the handler for agent-owned LLM work.
@@ -636,8 +593,8 @@ class ExecutorClient:
     def _backoff_delay(consecutive_errors: int) -> float:
         """Compute exponential backoff with wide jitter to prevent thundering herd.
 
-        When the backend goes down, all executor gateway loops (tasks, messages,
-        scope-requests × N agents) retry simultaneously. Without enough jitter,
+        When the backend goes down, all executor gateway loops (tasks and
+        messages × N agents) retry simultaneously. Without enough jitter,
         the flood of reconnection attempts triggers Fly's proxy rate limiter,
         preventing the machine from restarting. Wide jitter (0-50% of base)
         spreads reconnection attempts across a wider window.
@@ -656,7 +613,7 @@ class ExecutorClient:
         """Maintain the WebSocket connection that delivers gateway events.
 
         After join, the bridge calls `catchup` so the server drains any
-        QueuedMessage/QueuedTask/ScopeRequest rows that landed before this
+        QueuedMessage/QueuedTask/AgentQuery rows that landed before this
         connection was up (e.g., during a reconnect window) and pushes them
         as normal gateway events. Live events arrive via the standard
         PubSub → user_channel → push pipeline. There is no HTTP fallback.
@@ -706,10 +663,9 @@ class ExecutorClient:
                     response = reply.get("response", {}) if isinstance(reply, dict) else {}
                     if response:
                         logger.info(
-                            "[WS-GATEWAY] catchup drained messages=%s tasks=%s scope=%s queries=%s",
+                            "[WS-GATEWAY] catchup drained messages=%s tasks=%s queries=%s",
                             response.get("messages", 0),
                             response.get("tasks", 0),
-                            response.get("scope_requests", 0),
                             response.get("agent_queries", 0),
                         )
                 except Exception:
@@ -802,7 +758,7 @@ class ExecutorClient:
     def _ws_dispatch_event(self, topic: str, event: str, payload: dict) -> None:
         """Sync callback from PhoenixTransport. Schedules the async handler.
 
-        Parses gateway events into GatewayMessage/Task/ScopeRequest dataclasses,
+        Parses gateway events into GatewayMessage/Task/AgentQuery dataclasses,
         then dispatches to the shared wrappers so handler, dedup, ack, and
         concurrency semantics stay stable.
         """
@@ -820,11 +776,6 @@ class ExecutorClient:
             if not payload or not payload.get("id"):
                 return
             self._spawn_tracked(self._handle_ws_task(payload))
-
-        elif event == "gateway_scope_request":
-            if not payload or not payload.get("id"):
-                return
-            self._spawn_tracked(self._handle_ws_scope_request(payload))
 
         elif event == "gateway_agent_query":
             if not payload or not payload.get("id"):
@@ -881,32 +832,6 @@ class ExecutorClient:
         t = asyncio.create_task(self._handle_task_wrapper(task))
         self._background_tasks.add(t)
         t.add_done_callback(self._background_tasks.discard)
-
-    async def _handle_ws_scope_request(self, payload: dict) -> None:
-        try:
-            sr = ScopeRequest.from_dict(payload)
-        except Exception:
-            logger.exception("[WS-GATEWAY] Failed to parse gateway_scope_request payload")
-            return
-        if self._scope_request_handler is None:
-            return
-        logger.info("[WS-GATEWAY] Received scope request %s for conversation %s", sr.id, sr.conversation_id)
-        try:
-            result = await asyncio.wait_for(
-                self._scope_request_handler(sr),
-                timeout=25,
-            )
-            if result and isinstance(result, dict):
-                await self.respond_to_scope_request(
-                    sr.id,
-                    title=result.get("title", ""),
-                    description=result.get("description"),
-                    scope_message=result.get("scope_message"),
-                )
-        except asyncio.TimeoutError:
-            logger.warning("[WS-GATEWAY] Scope request handler timed out for %s", sr.id)
-        except Exception:
-            logger.exception("[WS-GATEWAY] Scope request handler failed for %s", sr.id)
 
     async def _handle_ws_agent_query(self, payload: dict) -> None:
         """Answer one agent query on this agent's own seat.
@@ -3172,54 +3097,8 @@ class ExecutorClient:
         )
 
     # ------------------------------------------------------------------
-    # Scope Requests
+    # Task Requests
     # ------------------------------------------------------------------
-
-    async def create_scope_requests(
-        self,
-        agent_ids: list[str],
-        conversation_id: str,
-        content: str,
-        request_context: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Create scope requests for one or more target agents.
-
-        Called by orchestrators before task creation to let agents scope
-        the work in their own voice.
-
-        Returns a list of created scope request dicts.
-        """
-        results = []
-        for agent_id in agent_ids:
-            body: dict[str, Any] = {
-                "agent_id": agent_id,
-                "conversation_id": conversation_id,
-                "content": content,
-            }
-            if request_context:
-                body["request_context"] = request_context
-            result = await self._post("/api/gateway/scope-requests", json=body)
-            results.append(result)
-        return results
-
-    async def collect_scope_responses(
-        self,
-        scope_request_ids: list[str],
-        timeout: int = 25,
-    ) -> dict[str, Any]:
-        """Collect scope responses from agents, waiting up to timeout seconds.
-
-        Returns a dict mapping agent_id → response for each agent that
-        responded within the timeout.
-        """
-        result = await self._post(
-            "/api/gateway/scope-requests/collect",
-            json={
-                "scope_request_ids": scope_request_ids,
-                "timeout": str(timeout),
-            },
-        )
-        return result.get("responses", {})
 
     async def submit_task_requests(
         self,
@@ -3229,9 +3108,10 @@ class ExecutorClient:
     ) -> dict[str, Any]:
         """Submit parsed <task_request> blocks for backend sequencing.
 
-        The backend owns the whole flow — orchestrator scope->create and
-        the default-assignee policy (H4 item 4, issue #86). The bridge
-        only emits the parsed blocks as data.
+        The backend owns the whole flow: each request becomes a task for
+        the agent it names, and one that names nobody is this agent's own
+        (H4 item 4, issue #86). The bridge only emits the parsed blocks as
+        data.
 
         `trigger_message_id` is the message that triggered this turn; the
         backend stamps it on created tasks so same-trigger peer duplicates
@@ -3244,27 +3124,6 @@ class ExecutorClient:
         if trigger_message_id:
             body["trigger_message_id"] = trigger_message_id
         return await self._post("/api/gateway/task-requests", json=body)
-
-    async def respond_to_scope_request(
-        self,
-        scope_request_id: str,
-        title: str,
-        description: str | None = None,
-        scope_message: str | None = None,
-    ) -> dict[str, Any]:
-        """Post a scope response for a scope request.
-
-        Called by agents after running their scoping LLM call.
-        """
-        body: dict[str, Any] = {"title": title}
-        if description:
-            body["description"] = description
-        if scope_message:
-            body["scope_message"] = scope_message
-        return await self._post(
-            f"/api/gateway/scope-requests/{scope_request_id}/respond",
-            json=body,
-        )
 
     async def _handle_message_wrapper(self, msg: GatewayMessage) -> None:
         """Wrapper that ensures semaphore release and error reporting."""

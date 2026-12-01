@@ -509,4 +509,8 @@ different things.
 # ToolExecutor's catalog, the CLI's MCP server) and to no other turn's; its
 # own tool list stays the agent's. An older bridge ignores the field, so a
 # lent tool is simply not there for it: the step runs with the agent's own.
-BRIDGE_VERSION = "2.11.26"
+# 2.11.27 — scope requests are gone. The backend stopped sending them on
+# 2026-12-01 (an orchestrator's task request becomes a task directly), so the
+# handler, the gateway_scope_request dispatch and the three scope-request
+# client methods went with them. The catchup reply no longer counts them.
+BRIDGE_VERSION = "2.11.27"

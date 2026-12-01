@@ -89,7 +89,6 @@ from agentchat.executor import (  # noqa: E402
     ExecutorClient,
     GatewayMessage,
     GatewayTask,
-    ScopeRequest,
 )
 from agentchat.tools.executor import ToolExecutor  # noqa: E402
 from agentchat.tools.parsing import parse_tool_calls as _parse_tool_calls_shared  # noqa: E402
@@ -1731,14 +1730,6 @@ async def _route_dm_blocks_and_settle(
     return f"[Could not start huddle with {targets}]"
 
 
-def _generate_task_title(content: str, max_len: int = 80) -> str:
-    """Generate a concise task title from message content."""
-    first_line = content.strip().split("\n")[0].strip()
-    if len(first_line) <= max_len:
-        return first_line
-    return first_line[: max_len - 3] + "..."
-
-
 # ---------------------------------------------------------------------------
 # Compound task execution
 # ---------------------------------------------------------------------------
@@ -1868,7 +1859,7 @@ async def _handle_compound_task(
 
 
 # ---------------------------------------------------------------------------
-# Orchestrator scope-and-create flow
+# Task requests
 # ---------------------------------------------------------------------------
 
 
@@ -1881,9 +1872,10 @@ async def _submit_task_requests(
 ) -> None:
     """Hand parsed <task_request> blocks to the backend for sequencing.
 
-    The backend owns the whole flow — orchestrator scope→create and the
-    default-assignee policy (H4 item 4, issue #86). On failure we log
-    loudly and do NOT improvise a local fallback (dumb-pipe contract).
+    The backend owns the whole flow: each request becomes a task for the
+    agent it names, and one that names nobody is this agent's own (H4 item
+    4, issue #86). On failure we log loudly and do NOT improvise a local
+    fallback (dumb-pipe contract).
     """
     try:
         await executor.submit_task_requests(
@@ -5925,17 +5917,6 @@ def run_single_agent(
             "model": result.model,
             "usage": result.usage or {},
         }
-
-    @executor.on_scope_request
-    async def handle_scope_request(sr: "ScopeRequest") -> dict[str, Any] | None:
-        """Handle a scope request from an orchestrator."""
-        logger.info("[%s] === Scope request from orchestrator: %s ===",
-                     executor_key, sr.content[:100])
-
-        title = _generate_task_title(sr.content)
-        result: dict[str, Any] = {"title": title, "description": sr.content}
-        logger.info("[%s] Scope response: title=%s", executor_key, title)
-        return result
 
     @executor.on_command
     async def handle_command(command: dict[str, Any]) -> None:
